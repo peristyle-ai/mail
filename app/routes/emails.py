@@ -2,6 +2,7 @@ from config import mail_config as cfg  # Phase 1c: schema-qualified table names
 from flask import Blueprint, request, jsonify
 from app.utils.auth import token_required
 from ..db import get_db_connection
+from ..utils.emails import extract_recipient_addresses
 from ..utils.embedding_enqueue import enqueue_embedding_job
 import logging
 import os
@@ -66,6 +67,18 @@ def looks_like_raw_email(content):
 def format_email_response(email_dict):
 	"""Format email dict for API response, mapping body_html to html and adding email addresses."""
 	result = dict(email_dict)
+
+	# Who this mail went to, read from its own headers.
+	#
+	# This is the only complete source. The envelope recipient
+	# (emails.recipient_id) is the FIRST LOCAL 'to' recipient and is
+	# NULL when every recipient is external, and email_recipients
+	# writes a local recipient's row against that recipient's Inbox
+	# copy rather than against the sent row -- so both of those lose
+	# addresses. The header is what the mail actually carried.
+	header_recipients = extract_recipient_addresses(result.get('headers'))
+	if header_recipients:
+		result['recipients'] = header_recipients
 	if 'body_html' in result:
 		result['html'] = result.pop('body_html')
 	if 'subject' in result:
@@ -1273,6 +1286,8 @@ def list_threads():
 			latest AS (
 				SELECT DISTINCT ON (v.thread_id)
 				       v.thread_id,
+				       v.id AS email_id,
+				       v.headers,
 				       v.subject,
 				       v.subject_normalized,
 				       v.body,
@@ -1285,6 +1300,8 @@ def list_threads():
 				ORDER BY v.thread_id, v.created_at DESC
 			)
 			SELECT r.thread_id,
+			       l.email_id,
+			       l.headers,
 			       l.subject,
 			       l.subject_normalized,
 			       LEFT(COALESCE(l.body, ''), 240) AS preview,
@@ -1304,6 +1321,11 @@ def list_threads():
 		for r in rows:
 			threads.append({
 				'thread_id': str(r['thread_id']),
+				'last_email_id': r['email_id'],
+				# Who this went to, from the message's own headers. The
+				# Sent folder lists mail the account sent, so the useful
+				# column is the destination, not the sender.
+				'last_recipients': extract_recipient_addresses(r['headers']),
 				'subject': r['subject'],
 				'subject_normalized': r['subject_normalized'],
 				'preview': r['preview'],
@@ -1425,6 +1447,7 @@ def list_thread_messages(thread_id):
 				SELECT DISTINCT ON (e.id)
 				       e.id, e.message_id, e.in_reply_to, e.subject, e.body,
 				       e.body_html, e.is_read, e.is_starred, e.created_at,
+				       e.headers,
 				       s.email AS sender_email, s.name AS sender_name,
 				       f.name AS folder_name
 				FROM {cfg.t("emails")} e
@@ -1475,6 +1498,17 @@ def list_thread_messages(thread_id):
 		messages = []
 		for r in rows:
 			recipients = recipients_map.get(r['id'], {'to': [], 'cc': [], 'bcc': []})
+
+			# Prefer the header set: it is the complete one (see
+			# format_email_response). email_recipients is the fallback
+			# for a row whose headers were not stored.
+			header_set = extract_recipient_addresses(r.get('headers'))
+			if header_set:
+				recipients = {'to': [], 'cc': [], 'bcc': []}
+				for entry in header_set:
+					recipients[entry['type']].append(
+						{'email': entry['email'], 'name': entry['name']}
+					)
 			messages.append({
 				'id': r['id'],
 				'message_id': r['message_id'],
