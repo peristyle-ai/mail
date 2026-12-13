@@ -120,6 +120,116 @@ def extract_from_headers_blob(headers_blob: Optional[str]) -> tuple[Optional[str
 
 
 # =============================================================================
+# Recipient extraction from a stored header blob
+# =============================================================================
+
+def _split_address_list(value: str) -> list:
+    """Split a header value into a list of (name, address) pairs.
+
+    Handles 'Name <addr>', '<addr>', bare 'addr', and comma-separated
+    lists of those. Commas inside an angle-bracketed address or inside
+    a quoted display name do not split the list.
+    """
+    parts = []
+    buf = ''
+    in_angle = False
+    in_quote = False
+    for ch in value or '':
+        if ch == '"':
+            in_quote = not in_quote
+            buf += ch
+        elif ch == '<' and not in_quote:
+            in_angle = True
+            buf += ch
+        elif ch == '>' and not in_quote:
+            in_angle = False
+            buf += ch
+        elif ch == ',' and not in_angle and not in_quote:
+            parts.append(buf)
+            buf = ''
+        else:
+            buf += ch
+    if buf.strip():
+        parts.append(buf)
+
+    out = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        name = None
+        addr = None
+        if '<' in part and '>' in part:
+            display, _, rest = part.partition('<')
+            addr = rest.split('>', 1)[0].strip()
+            display = display.strip().strip('"').strip()
+            name = display or None
+        else:
+            addr = part.strip()
+        # Strip a stray trailing '>' or quote.
+        addr = addr.strip().strip('<>').strip().strip('"').strip()
+        if addr:
+            out.append((name, addr))
+    return out
+
+
+def extract_recipient_addresses(headers_blob: Optional[str]) -> list:
+    """Return the To:/Cc:/Bcc: addresses carried by a stored header blob.
+
+    Each entry is {'email', 'name', 'type'} with type in
+    ('to', 'cc', 'bcc').
+
+    Header NAMES are matched exactly, so 'In-Reply-To:', 'Reply-To:'
+    and 'Delivered-To:' are never read as 'To:'. Folding (a header
+    continued on the next line) is joined. A header repeated in the
+    blob is read once -- outbound rows store their headers twice.
+
+    >>> extract_recipient_addresses('To: a@b.test, c@d.test')
+    [{'email': 'a@b.test', 'name': None, 'type': 'to'},
+     {'email': 'c@d.test', 'name': None, 'type': 'to'}]
+    >>> extract_recipient_addresses('In-Reply-To: <x@y.test>')
+    []
+    """
+    if not headers_blob:
+        return []
+
+    # Collect the first occurrence of each header we care about, joining
+    # folded continuation lines.
+    wanted = {'to': 'to', 'cc': 'cc', 'bcc': 'bcc'}
+    collected = {}
+    current = None
+    for line in headers_blob.replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+        if not line.strip():
+            continue
+        if line[:1] in (' ', '\t'):
+            if current is not None and current in collected:
+                collected[current] += ' ' + line.strip()
+            continue
+        name, sep, value = line.partition(':')
+        if not sep:
+            current = None
+            continue
+        key = name.strip().lower()
+        current = key
+        if key in wanted and key not in collected:
+            collected[key] = value.strip()
+
+    out = []
+    seen = set()
+    for key in ('to', 'cc', 'bcc'):
+        value = collected.get(key)
+        if not value:
+            continue
+        for name, addr in _split_address_list(value):
+            lowered = addr.lower()
+            if lowered in seen:
+                continue
+            seen.add(lowered)
+            out.append({'email': addr, 'name': name, 'type': wanted[key]})
+    return out
+
+
+# =============================================================================
 # Thread-ID computation (requires a DB cursor)
 # =============================================================================
 
